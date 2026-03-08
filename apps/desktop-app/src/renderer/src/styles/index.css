@@ -1,0 +1,30 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* 全局：透明背景（悬浮窗需要） */
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: transparent;
+  font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  color: #e2e8f0;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* 设置窗口：需要不透明背景 */
+html:has(.settings-root) {
+  background: #111827;
+}
+
+/* 滚动条 */
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(100,100,130,0.4); border-radius: 2px; }
+
+/* 风险灯 */
+.risk-green  { color: #22c55e; }
+.risk-yellow { color: #f59e0b; }
+.risk-red    { color: #ef4444; }

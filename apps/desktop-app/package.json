@@ -1,0 +1,92 @@
+{
+  "name": "replymate",
+  "version": "1.0.0",
+  "description": "ReplyMate - PC端对话辅助助手 / 潜台词翻译器",
+  "main": "./out/main/index.js",
+  "author": "ReplyMate Team",
+  "license": "MIT",
+  "homepage": "https://github.com/replymate/ReplyMate",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "postinstall": "electron-builder install-app-deps",
+    "pack": "electron-vite build && electron-builder --dir",
+    "dist": "electron-vite build && electron-builder",
+    "dist:win": "electron-vite build && electron-builder --win"
+  },
+  "dependencies": {
+    "electron-log": "^5.1.0",
+    "electron-store": "^8.1.0",
+    "electron-updater": "^6.1.0",
+    "node-fetch": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/react": "^18.2.0",
+    "@types/react-dom": "^18.2.0",
+    "@vitejs/plugin-react": "^4.2.0",
+    "autoprefixer": "^10.4.17",
+    "electron": "^28.1.0",
+    "electron-builder": "^24.9.0",
+    "electron-vite": "^2.0.0",
+    "postcss": "^8.4.33",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "tailwindcss": "^3.4.1",
+    "typescript": "^5.3.0",
+    "zustand": "^4.5.0"
+  },
+  "build": {
+    "appId": "com.replymate.app",
+    "productName": "ReplyMate",
+    "copyright": "Copyright © 2024-2026 ReplyMate",
+    "asar": true,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "resources/**/*",
+      "!resources/sidecar/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/sidecar",
+        "to": "sidecar",
+        "filter": ["**/*"]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "resources/icon.ico",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "ReplyMate",
+      "uninstallDisplayName": "ReplyMate",
+      "installerIcon": "resources/icon.ico",
+      "uninstallerIcon": "resources/icon.ico",
+      "language": "2052",
+      "license": "../../LICENSE"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "replymate",
+        "repo": "ReplyMate",
+        "releaseType": "release"
+      }
+    ]
+  }
+}
+
