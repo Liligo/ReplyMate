@@ -122,6 +122,7 @@ export default function App() {
   const [route, setRoute] = useState(window.location.hash)
   const store = useOverlayStore()
   const [detectedApps, setDetectedApps] = useState<DetectedChatWindow[]>([])
+  const detectedAppsRef = useRef<DetectedChatWindow[]>([])
   const isWatching = store.runtimeCache.watcherState === 'running'
 
   /* ── 联系人标签绑定 & 自动匹配 ── */
@@ -134,8 +135,11 @@ export default function App() {
   /** 手动输入名称时所在的进程 — 切换进程时自动解除手动覆盖 */
   const manualOverrideProcessRef = useRef('')
 
-  const clearDetectedContact = useCallback(() => {
-    if (manualContactOverrideRef.current) return
+  const clearDetectedContact = useCallback((force = false) => {
+    if (manualContactOverrideRef.current && !force) return
+    manualContactOverrideRef.current = false
+    manualOverrideProcessRef.current = ''
+    currentProcessRef.current = ''
     lastAutoNameRef.current = ''
     lastContactKeyRef.current = ''
     lastMatchedTagRef.current = null
@@ -431,6 +435,10 @@ export default function App() {
     return () => { active = false; clearInterval(pollTimer) }
   }, [applyDetectedContact, detectedApps, doAutoMatch, ocrDetectContactName, ocrNames])
 
+  useEffect(() => {
+    detectedAppsRef.current = detectedApps
+  }, [detectedApps])
+
   // 监听 hash 变化
   useEffect(() => {
     const onHash = () => setRoute(window.location.hash)
@@ -448,21 +456,33 @@ export default function App() {
     })()
   }, [])
 
-  // 定时检测聊天软件（每 5 秒轮询一次）
+  // 定时检测聊天软件（较高频轮询，确保最小化/切后台后标签及时清空）
   useEffect(() => {
     let active = true
     const poll = async () => {
       try {
         const resp = await window.replymate.detectChatApps()
         if (active && resp.ok) {
-          setDetectedApps(resp.windows || [])
+          const windows = Array.isArray(resp.windows) ? resp.windows : []
+          const hasAnyChatWindow = resp.hasAnyChatWindow ?? windows.length > 0
+          setDetectedApps(windows)
+          // 仅在确实没有任何可见聊天窗口（如最小化/关闭）时清空联系人与标签；
+          // 若只是悬浮球获得焦点导致聊天窗口暂时不在前台，则保留显示避免抖动。
+          if (windows.length === 0 && !hasAnyChatWindow) {
+            clearDetectedContact(true)
+          }
         }
-      } catch { /* ignore */ }
+      } catch {
+        if (active) {
+          setDetectedApps([])
+          clearDetectedContact(true)
+        }
+      }
     }
     poll() // 立即执行一次
-    const timer = setInterval(poll, 5_000)
+    const timer = setInterval(poll, 1_200)
     return () => { active = false; clearInterval(timer) }
-  }, [])
+  }, [clearDetectedContact])
 
   // 监听 profile 更新（区域标定完成后）
   useEffect(() => {
@@ -541,6 +561,10 @@ export default function App() {
       resetCooldowns()
     } else {
       // 启动
+      if (!detectedAppsRef.current.length) {
+        useOverlayStore.getState().setError('请先激活聊天窗口再启动监听')
+        return
+      }
       const messageRegion = getProfileMessageRegion(activeProfile)
       if (!messageRegion) {
         useOverlayStore.getState().setError('请先完成消息区域标定')
@@ -562,6 +586,17 @@ export default function App() {
 
   /** 增量管道：变化检测 → 增量OCR → 快响应 → debounced LLM */
   const handleIncrementalPipeline = async () => {
+    const activeDetected = detectedAppsRef.current[0]
+    if (!activeDetected) return
+
+    const activeProfile = useOverlayStore.getState().activeProfile
+    if (
+      activeProfile?.processName &&
+      activeProfile.processName.toLowerCase() !== activeDetected.processName.toLowerCase()
+    ) {
+      return
+    }
+
     const { runtimeCache, settings } = useOverlayStore.getState()
     const watchClient = getWatchClient()
 
@@ -710,14 +745,21 @@ export default function App() {
     // 始终从 store/IPC 获取最新数据，避免闭包陈旧问题
     const settings = useOverlayStore.getState().settings || await window.replymate.getSettings()
     const profile = useOverlayStore.getState().activeProfile || await window.replymate.getActiveProfile()
+    const activeDetected = detectedAppsRef.current[0]
 
-    // 1. 状态切换 — 进入分析/结果态时关闭穿透
-    window.replymate.setIgnoreMouse(false)
-    useOverlayStore.getState().setState('analyzing')
+    // 1. 先保持穿透执行截图，避免把悬浮层自身截进聊天区域
+    window.replymate.setIgnoreMouse(true)
+
+    if (!activeDetected) {
+      window.replymate.setIgnoreMouse(false)
+      useOverlayStore.getState().setError('请先激活要分析的聊天窗口')
+      return
+    }
 
     // 2. 检查是否有标定区域
     const messageRegion = getProfileMessageRegion(profile)
     if (!messageRegion) {
+      window.replymate.setIgnoreMouse(false)
       useOverlayStore.getState().setError('请先完成消息区域标定（点击悬浮球右键 → 设置 → 标定）')
       return
     }
@@ -725,6 +767,7 @@ export default function App() {
     // 3. 调用 sidecar 截图 + OCR
     const capture = await captureOCR(messageRegion, profile?.windowBinding)
     if (!capture.ok || !capture.text) {
+      window.replymate.setIgnoreMouse(false)
       useOverlayStore.getState().setError(capture.error || '采集失败，请确认 Sidecar 已启动')
       return
     }
@@ -733,15 +776,20 @@ export default function App() {
 
     // 4. 低置信度提示 → 进入编辑模式
     if (capture.confidence !== undefined && capture.confidence < 0.6) {
+      window.replymate.setIgnoreMouse(false)
       useOverlayStore.getState().setState('editing')
       return
     }
 
-    // 5. 脱敏 — 优先使用带方向标记的文本发送给 LLM
+    // 5. 进入分析态：保持窗口穿透，透明区域可点击到底层窗口
+    window.replymate.setIgnoreMouse(true)
+    useOverlayStore.getState().setState('analyzing')
+
+    // 6. 脱敏 — 优先使用带方向标记的文本发送给 LLM
     const llmText = capture.annotatedText || capture.text
     const textToSend = sanitizeText(llmText, settings.privacy?.sanitizeEnabled)
 
-    // 5.1 获取标签策略 + 用户意图
+    // 6.1 获取标签策略 + 用户意图
     const activeTag = useOverlayStore.getState().getActiveTag()
     const userIntent = useOverlayStore.getState().userIntent
     const tagDirective = activeTag?.promptDirective || undefined
@@ -758,7 +806,7 @@ export default function App() {
     // 分析完成后清除单次意图
     useOverlayStore.getState().clearUserIntent()
 
-    // 5.5 自动保存对话到 SQLite（不阻塞主流程）
+    // 6.5 自动保存对话到 SQLite（不阻塞主流程）
     let convId: number | undefined
     try {
       const saveResp = await window.replymate.saveConversation({
@@ -773,19 +821,21 @@ export default function App() {
       if (saveResp.ok) convId = saveResp.conversationId
     } catch { /* non-critical */ }
 
-    // 6. 调 LLM（使用注入标签策略的 prompt；支持 VLM 时附带截图）
+    // 7. 调 LLM（使用注入标签策略的 prompt；支持 VLM 时附带截图）
     const llmResult = await analyzeLLM(
       promptUser, settings.llm, customSystem,
       undefined,
       capture.imageBase64,
     )
     if (llmResult.ok && llmResult.result) {
+      window.replymate.setIgnoreMouse(false)
       useOverlayStore.getState().setResult(llmResult.result)
       // 回填 LLM 结果到数据库
       if (convId) {
         window.replymate.updateConversationResult(convId, llmResult.result).catch(() => {})
       }
     } else {
+      window.replymate.setIgnoreMouse(false)
       useOverlayStore.getState().setError(llmResult.error || 'LLM 分析失败')
     }
   }
@@ -794,6 +844,8 @@ export default function App() {
   const handleReanalyze = async (editedText: string) => {
     const settings = useOverlayStore.getState().settings || await window.replymate.getSettings()
     const profile = useOverlayStore.getState().activeProfile
+    // 编辑重分析期间同样保持窗口穿透
+    window.replymate.setIgnoreMouse(true)
     useOverlayStore.getState().setState('analyzing')
     const textToSend = sanitizeText(editedText, settings.privacy?.sanitizeEnabled)
 
@@ -826,11 +878,13 @@ export default function App() {
 
     const llmResult = await analyzeLLM(promptUser, settings.llm, customSystem)
     if (llmResult.ok && llmResult.result) {
+      window.replymate.setIgnoreMouse(false)
       useOverlayStore.getState().setResult(llmResult.result)
       if (convId) {
         window.replymate.updateConversationResult(convId, llmResult.result).catch(() => {})
       }
     } else {
+      window.replymate.setIgnoreMouse(false)
       useOverlayStore.getState().setError(llmResult.error || 'LLM 分析失败')
     }
   }
@@ -899,8 +953,8 @@ export default function App() {
       )}
 
       {store.state === 'analyzing' && (
-        <div className="flex items-center justify-center h-full overflow-hidden" style={{ pointerEvents: 'auto', opacity: panelOpacity }}>
-          <div className="bg-eq-card rounded-2xl px-6 py-4 flex items-center gap-3 shadow-xl">
+        <div className="flex items-center justify-center h-full overflow-hidden" style={{ pointerEvents: 'none', opacity: panelOpacity }}>
+          <div className="bg-eq-card rounded-2xl px-6 py-4 flex items-center gap-3 shadow-xl" style={{ pointerEvents: 'auto' }}>
             <div className="w-5 h-5 border-2 border-eq-primary border-t-transparent rounded-full animate-spin" />
             <span className="text-eq-text text-sm">正在分析对话…</span>
           </div>

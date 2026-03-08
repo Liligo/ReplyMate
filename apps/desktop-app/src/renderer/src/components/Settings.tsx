@@ -32,9 +32,18 @@ export default function Settings() {
   const [sidecarOk, setSidecarOk] = useState<boolean | null>(null)
   const [loadError, setLoadError] = useState('')
   const [appVersion, setAppVersion] = useState('...')
-  const [hasProfile, setHasProfile] = useState(false)
+  const [hasDualCalibration, setHasDualCalibration] = useState(false)
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const statusTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const refreshOnboardingProfileStatus = useCallback(async () => {
+    try {
+      const profile = await window.replymate.getActiveProfile?.()
+      setHasDualCalibration(hasDualRegionCalibration(profile))
+    } catch {
+      setHasDualCalibration(false)
+    }
+  }, [])
 
   // 加载设置
   useEffect(() => {
@@ -53,16 +62,19 @@ export default function Settings() {
       }
       // 获取应用版本
       window.replymate.getAppVersion?.().then((v: string) => setAppVersion(v)).catch(() => {})
-      // 检查是否已标定区域
-      window.replymate.getActiveProfile?.().then((p: any) => {
-        setHasProfile(!!(p?.messageRegion || p?.region))
-      }).catch(() => {})
+      // 检查是否完成双区域标定（Onboarding）
+      void refreshOnboardingProfileStatus()
     })()
+
+    window.replymate.onProfileUpdated(() => {
+      void refreshOnboardingProfileStatus()
+    })
+
     return () => {
       if (saveTimer.current) clearTimeout(saveTimer.current)
       if (statusTimer.current) clearTimeout(statusTimer.current)
     }
-  }, [])
+  }, [refreshOnboardingProfileStatus])
 
   // 自动保存（防抖 600ms）
   const autoSave = useCallback((newSettings: AppSettings) => {
@@ -158,7 +170,7 @@ export default function Settings() {
         {/* 首次使用引导 */}
         <Onboarding
           apiKeySet={!!settings.llm.apiKey}
-          regionSet={hasProfile}
+          regionSet={hasDualCalibration}
           onDismiss={() => {}}
         />
         {activeTab === 'model'    && <TabModel settings={settings} onChange={autoSave} />}

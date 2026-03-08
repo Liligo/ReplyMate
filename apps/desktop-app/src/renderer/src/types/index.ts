@@ -234,6 +234,12 @@ export interface DetectedChatWindow {
   clientTop: number
 }
 
+export interface DetectChatAppsResponse {
+  ok: boolean
+  windows: DetectedChatWindow[]
+  hasAnyChatWindow?: boolean
+}
+
 /* ── 对话会话 ── */
 
 export interface ChatSession {
@@ -289,7 +295,7 @@ export interface ReplyMateAPI {
   moveOverlay: (dx: number, dy: number) => Promise<boolean>
   moveOverlayTo: (x: number, y: number) => Promise<boolean>
   sidecarHealth: () => Promise<{ ok: boolean }>
-  detectChatApps: () => Promise<{ ok: boolean; windows: DetectedChatWindow[] }>
+  detectChatApps: () => Promise<DetectChatAppsResponse>
   saveConversation: (data: any) => Promise<{ ok: boolean; sessionId?: string; conversationId?: number }>
   updateConversationResult: (convId: number, llmResult: any) => Promise<{ ok: boolean }>
   listSessions: () => Promise<{ ok: boolean; sessions: ChatSession[] }>

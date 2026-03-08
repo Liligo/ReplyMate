@@ -272,7 +272,7 @@ export default function FloatingDot({
           )}
 
           {/* ── 当前标签角标（非 hover 时始终显示） ── */}
-          {activeTag && !showTagPanel && (
+          {activeTag && activeAppLabel && !showTagPanel && (
             <div className="flex items-center gap-1 bg-eq-card/90 backdrop-blur-sm rounded-md
               px-2 py-0.5 border border-gray-700/30 select-none cursor-pointer"
               onClick={(e) => { e.stopPropagation(); setShowTagPanel(true) }}

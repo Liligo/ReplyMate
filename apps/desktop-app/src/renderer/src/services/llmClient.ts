@@ -104,24 +104,50 @@ export async function analyzeLLM(
       ]
     : userMsg
 
+  const requestBodyBase = {
+    model: config.model,
+    messages: [
+      { role: 'system', content: systemMsg },
+      { role: 'user', content: userContent }
+    ],
+    temperature: 0.7,
+    max_tokens: 2000
+  }
+
   try {
-    const resp = await fetch(`${config.baseUrl}/chat/completions`, {
+    // 优先请求 JSON 输出；若服务商不支持 response_format，则自动降级重试
+    let resp = await fetch(`${config.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${config.apiKey}`
       },
       body: JSON.stringify({
-        model: config.model,
-        messages: [
-          { role: 'system', content: systemMsg },
-          { role: 'user', content: userContent }
-        ],
-        temperature: 0.7,
-        max_tokens: 2000
+        ...requestBodyBase,
+        response_format: { type: 'json_object' },
       }),
       signal: AbortSignal.timeout(90_000)
     })
+
+    if (!resp.ok) {
+      const firstErrBody = await resp.text()
+      const unsupportedResponseFormat =
+        /response_format|json_object|unsupported|not support|schema/i.test(firstErrBody)
+
+      if (unsupportedResponseFormat) {
+        resp = await fetch(`${config.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${config.apiKey}`
+          },
+          body: JSON.stringify(requestBodyBase),
+          signal: AbortSignal.timeout(90_000)
+        })
+      } else {
+        return { ok: false, error: `LLM API 错误 (${resp.status}): ${firstErrBody.slice(0, 200)}` }
+      }
+    }
 
     if (!resp.ok) {
       const errBody = await resp.text()
@@ -149,23 +175,119 @@ export async function analyzeLLM(
 
 /** 尝试从 LLM 输出中提取 JSON */
 function tryParseJSON(text: string): any {
-  // 直接尝试
-  try { return JSON.parse(text) } catch { /* noop */ }
+  const candidates = new Set<string>()
+  const raw = (text || '').trim()
+  if (raw) candidates.add(raw)
 
-  // 尝试提取 ```json ... ``` 块
-  const match = text.match(/```json\s*([\s\S]*?)```/)
-  if (match) {
-    try { return JSON.parse(match[1]) } catch { /* noop */ }
+  // 提取 fenced code block
+  for (const match of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    if (match[1]?.trim()) candidates.add(match[1].trim())
   }
 
-  // 尝试找到第一个 { ... } 块
-  const braceStart = text.indexOf('{')
-  const braceEnd = text.lastIndexOf('}')
-  if (braceStart >= 0 && braceEnd > braceStart) {
-    try { return JSON.parse(text.slice(braceStart, braceEnd + 1)) } catch { /* noop */ }
+  const firstObject = extractFirstBalancedObject(raw)
+  if (firstObject) {
+    candidates.add(firstObject)
+  }
+
+  for (const candidate of candidates) {
+    // 1) 标准 JSON 解析
+    try {
+      return JSON.parse(candidate)
+    } catch {
+      // noop
+    }
+
+    // 2) 宽松修复：兼容单引号 / Python 布尔值 / None / 末尾逗号
+    const repaired = repairJsonLike(candidate)
+    try {
+      return JSON.parse(repaired)
+    } catch {
+      // noop
+    }
   }
 
   return null
+}
+
+function extractFirstBalancedObject(text: string): string | null {
+  let depth = 0
+  let start = -1
+  let inString = false
+  let quoteChar = ''
+  let escape = false
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+
+    if (escape) {
+      escape = false
+      continue
+    }
+
+    if (inString) {
+      if (ch === '\\') {
+        escape = true
+      } else if (ch === quoteChar) {
+        inString = false
+        quoteChar = ''
+      }
+      continue
+    }
+
+    if (ch === '"' || ch === '\'') {
+      inString = true
+      quoteChar = ch
+      continue
+    }
+
+    if (ch === '{') {
+      if (depth === 0) start = i
+      depth++
+      continue
+    }
+
+    if (ch === '}') {
+      if (depth === 0) continue
+      depth--
+      if (depth === 0 && start >= 0) {
+        return text.slice(start, i + 1)
+      }
+    }
+  }
+
+  return null
+}
+
+function escapeJsonStringLiteral(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r?\n/g, '\\n')
+}
+
+function repairJsonLike(text: string): string {
+  let s = text.trim()
+  s = s.replace(/^\uFEFF/, '')
+  s = s.replace(/[“”]/g, '"').replace(/[‘’]/g, '\'')
+  s = s.replace(/\bNone\b/g, 'null')
+  s = s.replace(/\bTrue\b/g, 'true')
+  s = s.replace(/\bFalse\b/g, 'false')
+
+  // {'k': ...} -> {"k": ...}
+  s = s.replace(/'([^'\\]*(?:\\.[^'\\]*)*)'\s*:/g, (_m, key) => {
+    return `"${escapeJsonStringLiteral(key)}":`
+  })
+  // : 'v' -> : "v"
+  s = s.replace(/:\s*'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_m, value) => {
+    return `: "${escapeJsonStringLiteral(value)}"`
+  })
+  // [ 'a', 'b' ] 中的单引号字符串
+  s = s.replace(/([\[,]\s*)'([^'\\]*(?:\\.[^'\\]*)*)'(\s*[\],])/g, (_m, pre, value, post) => {
+    return `${pre}"${escapeJsonStringLiteral(value)}"${post}`
+  })
+  // 去掉结尾多余逗号
+  s = s.replace(/,\s*([}\]])/g, '$1')
+  return s
 }
 
 /** JSON 解析失败时的兜底结构 */

@@ -80,6 +80,14 @@ let settingsWindow: BrowserWindow | null = null
 let regionWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value))
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
 function normalizeProcessName(processName?: string): string {
   return (processName || '').trim().toLowerCase()
 }
@@ -166,20 +174,62 @@ function switchActiveProfileForProcess(processName?: string): boolean {
 const DEFAULT_OVERLAY_WIDTH = 420
 const DEFAULT_OVERLAY_HEIGHT = 560
 
+function getOverlaySize(): { width: number; height: number } {
+  const settings = getSettings()
+  const widthRaw = settings.overlay?.width
+  const heightRaw = settings.overlay?.height
+  const width = isFiniteNumber(widthRaw) ? Math.round(widthRaw) : DEFAULT_OVERLAY_WIDTH
+  const height = isFiniteNumber(heightRaw) ? Math.round(heightRaw) : DEFAULT_OVERLAY_HEIGHT
+  return {
+    width: clamp(width, 240, 1200),
+    height: clamp(height, 240, 1400),
+  }
+}
+
+function getOverlaySafePosition(width: number, height: number, preferredX?: number, preferredY?: number): { x: number; y: number } {
+  const displays = screen.getAllDisplays()
+  const primaryWorkArea = screen.getPrimaryDisplay().workArea
+
+  const initialX = isFiniteNumber(preferredX)
+    ? preferredX
+    : primaryWorkArea.x + primaryWorkArea.width - width - 16
+  const initialY = isFiniteNumber(preferredY)
+    ? preferredY
+    : primaryWorkArea.y + primaryWorkArea.height - height - 16
+
+  const candidate = { x: initialX, y: initialY, width, height }
+  const hasIntersection = displays.some((display) => {
+    const area = display.workArea
+    return (
+      candidate.x < area.x + area.width &&
+      candidate.x + candidate.width > area.x &&
+      candidate.y < area.y + area.height &&
+      candidate.y + candidate.height > area.y
+    )
+  })
+
+  const targetArea = hasIntersection
+    ? screen.getDisplayMatching(candidate).workArea
+    : primaryWorkArea
+
+  const maxX = targetArea.x + Math.max(0, targetArea.width - width)
+  const maxY = targetArea.y + Math.max(0, targetArea.height - height)
+  return {
+    x: clamp(initialX, targetArea.x, maxX),
+    y: clamp(initialY, targetArea.y, maxY),
+  }
+}
+
 /* ── 创建悬浮窗（透明 + 置顶 + 无框） ── */
 function createOverlayWindow(): BrowserWindow {
-  const primaryDisplay = screen.getPrimaryDisplay()
-  const { width: screenW, height: screenH } = primaryDisplay.workAreaSize
-
-  const settings = getSettings()
-  const overlayW = settings.overlay?.width ?? DEFAULT_OVERLAY_WIDTH
-  const overlayH = settings.overlay?.height ?? DEFAULT_OVERLAY_HEIGHT
+  const { width: overlayW, height: overlayH } = getOverlaySize()
+  const { x, y } = getOverlaySafePosition(overlayW, overlayH)
 
   const win = new BrowserWindow({
     width: overlayW,
     height: overlayH,
-    x: screenW - overlayW - 16,
-    y: screenH - overlayH - 16,
+    x,
+    y,
     transparent: true,
     frame: false,
     alwaysOnTop: true,
@@ -204,7 +254,37 @@ function createOverlayWindow(): BrowserWindow {
   // 默认开启鼠标穿透 + forward：透明区域可被点穿，
   // 有内容的区域（CSS pointer-events:auto）仍可接收事件
   win.setIgnoreMouseEvents(true, { forward: true })
+
+  win.on('closed', () => {
+    if (overlayWindow === win) {
+      overlayWindow = null
+    }
+    log.warn('[overlay] window closed')
+  })
+
   return win
+}
+
+function ensureOverlayWindow(): BrowserWindow {
+  if (!overlayWindow || overlayWindow.isDestroyed()) {
+    overlayWindow = createOverlayWindow()
+  }
+  return overlayWindow
+}
+
+function showOverlayWindow(): void {
+  const win = ensureOverlayWindow()
+  const { width, height } = getOverlaySize()
+  const currentBounds = win.getBounds()
+  const { x, y } = getOverlaySafePosition(width, height, currentBounds.x, currentBounds.y)
+  win.setBounds({ x, y, width, height })
+  win.setAlwaysOnTop(true, 'screen-saver')
+
+  if (win.isMinimized()) {
+    win.restore()
+  }
+
+  win.show()
 }
 
 /* ── 创建设置窗口 ── */
@@ -282,7 +362,7 @@ function createTray(): void {
   tray.setToolTip(`ReplyMate v${app.getVersion()}`)
 
   const contextMenu = Menu.buildFromTemplate([
-    { label: '显示悬浮球', click: () => overlayWindow?.show() },
+    { label: '显示悬浮球', click: () => showOverlayWindow() },
     { label: '标定聊天区域', click: () => openRegionSelector() },
     { type: 'separator' },
     { label: '设置', accelerator: 'CmdOrCtrl+,', click: () => openSettings() },
@@ -323,7 +403,7 @@ function createTray(): void {
   ])
   tray.setContextMenu(contextMenu)
   // 单击显示悬浮球
-  tray.on('click', () => overlayWindow?.show())
+  tray.on('click', () => showOverlayWindow())
   // 双击打开设置（Windows 标准行为）
   tray.on('double-click', () => openSettings())
 }
@@ -514,9 +594,29 @@ function setupIPC(): void {
         .map((a: any) => a.processName.trim().toLowerCase())
         .join(',')
       const qs = extraProcs ? `?extra=${encodeURIComponent(extraProcs)}` : ''
-      const result = await callSidecar(`/window/chat-apps${qs}`, null, 'GET')
-      if (result?.ok && Array.isArray(result.windows) && result.windows.length > 0) {
-        switchActiveProfileForProcess(result.windows[0].processName)
+      const [chatAppsResult, foregroundResult] = await Promise.all([
+        callSidecar(`/window/chat-apps${qs}`, null, 'GET'),
+        callSidecar('/window/foreground', null, 'GET'),
+      ])
+
+      if (!chatAppsResult?.ok) {
+        return chatAppsResult
+      }
+
+      const windows = Array.isArray(chatAppsResult.windows) ? chatAppsResult.windows : []
+      const foregroundHwnd = Number(foregroundResult?.window?.hwnd || 0)
+      const activeWindows = foregroundHwnd > 0
+        ? windows.filter((w: any) => Number(w?.hwnd || 0) === foregroundHwnd)
+        : []
+
+      const result = {
+        ...chatAppsResult,
+        windows: activeWindows,
+        hasAnyChatWindow: windows.length > 0,
+      }
+
+      if (activeWindows.length > 0) {
+        switchActiveProfileForProcess(activeWindows[0].processName)
       }
       return result
     } catch (err: any) {
@@ -700,7 +800,7 @@ app.whenReady().then(async () => {
   ensureProfilesSeeded()
   setupIPC()
   createTray()
-  overlayWindow = createOverlayWindow()
+  overlayWindow = ensureOverlayWindow()
 
   // 注册全局热键
   registerHotkeys(overlayWindow)
@@ -724,9 +824,7 @@ app.whenReady().then(async () => {
 
 // 单实例锁：第二个实例尝试启动时，聚焦已有窗口
 app.on('second-instance', () => {
-  if (overlayWindow && !overlayWindow.isDestroyed()) {
-    overlayWindow.show()
-  }
+  showOverlayWindow()
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     settingsWindow.focus()
   }
